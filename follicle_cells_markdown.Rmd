@@ -1,0 +1,385 @@
+---
+title: "Isolating Follicle and Polar Cells from *Drosophila* Ovary Single-Cell RNA-seq Data"
+author: "Levon Galstyan"
+date: "October 20, 2026"
+output:
+  github_document: default
+  html_document:
+    number_sections: true
+    code_folding: show
+    df_print: paged
+---
+
+# Overview
+
+This analysis selects follicle cells and polar cells from a single-cell RNA-seq
+atlas of the adult *Drosophila* ovary, for later gene regulatory network analysis.
+The three samples are filtered for quality, cleared of doublets, normalized with
+SCTransform and integrated. The cells are then clustered, and the cluster holding
+the pre-follicle, follicle and polar cells is identified with marker genes and
+saved.
+
+## Data source
+
+The single-cell RNA-seq data analysed here come from:
+
+> Rust, K., Byrnes, L.E., Yu, K.S. *et al.* A single-cell atlas and lineage analysis of the adult *Drosophila* ovary. *Nat Commun* **11**, 5628 (2020). <https://doi.org/10.1038/s41467-020-19361-0>
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  message = FALSE,
+  warning = FALSE,
+  fig.width = 10,
+  fig.height = 7
+)
+
+# In R Markdown, setwd() only lasts for one chunk.
+# Set the working directory for every chunk here instead.
+knitr::opts_knit$set(root.dir = "/Users/vandorenlab/Desktop/scAtlas_3/")
+```
+
+# Libraries
+
+```{r libraries}
+library(Seurat)
+library(scuttle)
+library(scDblFinder)
+library(glmGamPoi)
+```
+
+# Load data
+
+Three adult ovary datasets were downloaded from the Gene Expression Omnibus (GEO),
+series [GSE136162](https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE136162),
+as processed 10x Genomics count matrices:
+
+| Sample folder | GEO accession | GEO title | Genotype |
+|---|---|---|---|
+| `sample_1/` | GSM4615209 | Adult ovary dataset1 | *109-30-Gal4/+; 13CO6-GFP/UAS-CD8::GFP* (MACS-enriched) |
+| `sample_2/` | GSM4615210 | Adult ovary dataset2 | Canton-S |
+| `sample_3/` | GSM4615211 | Adult ovary dataset3 | Canton-S |
+
+All three were generated with the 10x Genomics Chromium Single Cell 3' v2 kit and
+sequenced on a HiSeq 2500.
+
+Each sample folder contains the three compressed files that `Read10X()` expects:
+
+```
+sample_1/
+├── barcodes.tsv.gz
+├── features.tsv.gz
+└── matrix.mtx.gz
+```
+
+```{r load-data}
+data1 <- Read10X("sample_1/")
+data2 <- Read10X("sample_2/")
+data3 <- Read10X("sample_3/")
+
+seurat.1 <- CreateSeuratObject(counts = data1, project = "sample_1")
+seurat.2 <- CreateSeuratObject(counts = data2, project = "sample_2")
+seurat.3 <- CreateSeuratObject(counts = data3, project = "sample_3")
+```
+
+## Merge samples
+
+Cell IDs get a sample prefix because some barcodes appear in more than one sample.
+
+```{r merge}
+merged_seu <- merge(
+  seurat.1,
+  y = c(seurat.2, seurat.3),
+  add.cell.ids = c("sample1", "sample2", "sample3")
+)
+
+unique(merged_seu@meta.data$orig.ident)
+```
+
+# Quality control
+
+## Mitochondrial percentage
+
+The pattern `^mt:` matches *Drosophila* mitochondrial genes. Cells with a high
+mitochondrial fraction are likely to be damaged or dying.
+
+```{r mito}
+merged_seu$mitoPercent <- PercentageFeatureSet(merged_seu, pattern = "^mt:")
+```
+
+```{r qc-plots-raw, fig.height=10}
+VlnPlot(merged_seu, c("nCount_RNA", "nFeature_RNA", "mitoPercent"), pt.size = 0.2, ncol = 1)
+```
+
+## Filtering
+
+Cells with ≥5% mitochondrial reads are removed first. Then, within each sample,
+cells more than 3 median absolute deviations (MADs) from the sample median for
+the number of detected genes (`nFeature_RNA`) or total counts (`nCount_RNA`)
+are removed. Using per-sample MADs instead of a fixed cutoff lets each sample
+get its own threshold.
+
+The MADs are calculated on the log scale (`log = TRUE`). Counts and gene numbers
+are strongly right-skewed, and on the raw scale the large spread makes the lower
+cutoff meaningless (for total counts it falls below zero). On the log scale the
+distributions are roughly symmetric, so each sample gets a real minimum for both
+depth and complexity. The cutoffs in the table below are converted back to the
+original scale.
+
+```{r filter}
+# remove cells with >=5% mitochondrial reads
+merged_seu <- subset(merged_seu, subset = mitoPercent < 5)
+
+all_cells_to_keep <- c()
+samples <- unique(merged_seu$orig.ident)
+
+for (s in samples) {
+  subset_obj <- subset(merged_seu, subset = orig.ident == s)
+
+  keep_nFeature <- !isOutlier(subset_obj$nFeature_RNA, nmads = 3, type = "both", log = TRUE)
+  keep_nCount   <- !isOutlier(subset_obj$nCount_RNA,   nmads = 3, type = "both", log = TRUE)
+
+  keep_cells <- colnames(subset_obj)[keep_nFeature & keep_nCount]
+  all_cells_to_keep <- c(all_cells_to_keep, keep_cells)
+}
+
+filtered_merged <- subset(merged_seu, cells = all_cells_to_keep)
+```
+
+### MAD thresholds per sample
+
+```{r mad-thresholds}
+mad_thresholds <- lapply(samples, function(s) {
+  meta <- merged_seu@meta.data[merged_seu$orig.ident == s, ]
+  f <- attr(isOutlier(meta$nFeature_RNA, nmads = 3, type = "both", log = TRUE), "thresholds")
+  c <- attr(isOutlier(meta$nCount_RNA,   nmads = 3, type = "both", log = TRUE), "thresholds")
+  data.frame(
+    sample         = s,
+    nFeature_lower = round(f["lower"]),
+    nFeature_upper = round(f["higher"]),
+    nCount_lower   = round(c["lower"]),
+    nCount_upper   = round(c["higher"]),
+    cells_before   = nrow(meta),
+    cells_after    = sum(filtered_merged$orig.ident == s)
+  )
+})
+mad_thresholds <- do.call(rbind, mad_thresholds)
+rownames(mad_thresholds) <- NULL
+knitr::kable(mad_thresholds)
+```
+
+### After filtering
+
+```{r qc-after}
+length(Cells(filtered_merged))
+table(filtered_merged$orig.ident)
+```
+
+```{r qc-plots-filtered, fig.height=10}
+VlnPlot(filtered_merged, c("nCount_RNA", "nFeature_RNA", "mitoPercent"),
+        group.by = "orig.ident", pt.size = 0.2, ncol = 1)
+```
+
+# Doublet removal (scDblFinder)
+
+Doublets are called separately for each sample, and only singlets are kept.
+
+```{r doublets}
+set.seed(123)  # scDblFinder is stochastic; this makes doublet calls reproducible
+
+obj1 <- subset(filtered_merged, subset = orig.ident == "sample_1")
+sce1 <- scDblFinder(as.SingleCellExperiment(obj1))
+sce1
+
+obj2 <- subset(filtered_merged, subset = orig.ident == "sample_2")
+sce2 <- scDblFinder(as.SingleCellExperiment(obj2))
+sce2
+
+obj3 <- subset(filtered_merged, subset = orig.ident == "sample_3")
+sce3 <- scDblFinder(as.SingleCellExperiment(obj3))
+sce3
+```
+
+```{r remove-doublets}
+obj1$scDblFinder.class <- colData(sce1)$scDblFinder.class
+obj1$scDblFinder.score <- colData(sce1)$scDblFinder.score
+obj1 <- subset(obj1, subset = scDblFinder.class == "singlet")
+
+obj2$scDblFinder.class <- colData(sce2)$scDblFinder.class
+obj2$scDblFinder.score <- colData(sce2)$scDblFinder.score
+obj2 <- subset(obj2, subset = scDblFinder.class == "singlet")
+
+obj3$scDblFinder.class <- colData(sce3)$scDblFinder.class
+obj3$scDblFinder.score <- colData(sce3)$scDblFinder.score
+obj3 <- subset(obj3, subset = scDblFinder.class == "singlet")
+```
+
+# SCTransform per sample
+
+```{r sctransform}
+obj1 <- SCTransform(obj1, verbose = FALSE)
+obj2 <- SCTransform(obj2, verbose = FALSE)
+obj3 <- SCTransform(obj3, verbose = FALSE)
+
+filtered_merged <- merge(obj1, y = c(obj2, obj3))
+filtered_list <- list(obj1, obj2, obj3)
+```
+
+```{r post-sct-qc, fig.height=10}
+VlnPlot(filtered_merged, c("nCount_RNA", "nFeature_RNA", "mitoPercent"),
+        group.by = "orig.ident", pt.size = 0.2, ncol = 1)
+
+table(filtered_merged$orig.ident)
+```
+
+# Integration (SCT + CCA anchors)
+
+The integrated object is too large (>2 GB) for knitr's cache, so it is saved
+with `saveRDS()` instead. On later knits it is loaded from that file. Delete the
+file to force integration to re-run (for example after changing QC or doublet
+settings).
+
+```{r integration}
+integrated_file <- "combined_integrated_logMAD.rds"
+
+if (file.exists(integrated_file)) {
+  combined <- readRDS(integrated_file)
+} else {
+  features <- SelectIntegrationFeatures(object.list = filtered_list, nfeatures = 3000)
+  filtered_list <- PrepSCTIntegration(object.list = filtered_list, anchor.features = features)
+
+  anchors <- FindIntegrationAnchors(
+    object.list = filtered_list,
+    normalization.method = "SCT",
+    anchor.features = features
+  )
+
+  combined <- IntegrateData(
+    anchorset = anchors,
+    normalization.method = "SCT"
+  )
+
+  saveRDS(combined, integrated_file)
+  rm(anchors); gc()  # free memory; anchors are not needed downstream
+}
+```
+
+## Dimensionality reduction and clustering
+
+```{r dimred}
+DefaultAssay(combined) <- "integrated"
+combined <- RunPCA(combined)
+combined
+ElbowPlot(combined, ndims = 50)
+
+combined <- FindNeighbors(combined, dims = 1:50)
+combined <- FindClusters(combined, resolution = 1.2)
+
+set.seed(123)
+combined <- RunUMAP(combined, dims = 1:50)
+DimPlot(combined, reduction = "umap", label = TRUE)
+```
+
+# Marker gene exploration
+
+```{r set-sct}
+DefaultAssay(combined) <- "SCT"
+```
+
+## Germ cell marker
+
+```{r markers-germ}
+FeaturePlot(combined, c("vas"))
+```
+
+## Somatic cell markers
+
+```{r markers-somatic}
+FeaturePlot(combined, c("tj", "mamo"))
+```
+
+## TF markers
+
+```{r markers-tf}
+FeaturePlot(combined, c("CG14401", "CG32170", "CG5001", "CG10311"))
+```
+
+## CC markers
+
+```{r markers-cc}
+FeaturePlot(combined, c("Cpr78E", "Tsp42Ek", "CG34398", "Cyp6a9"))
+```
+
+## FSC/pre-FC markers
+
+```{r markers-fsc}
+FeaturePlot(combined, c("AdamTS-A", "Fas3", "CG1136", "eya"))
+```
+
+## Anterior/central/posterior escort cell markers
+
+```{r markers-ec, fig.height=14}
+FeaturePlot(combined, c("fax", "NetA", "Notum", "laza", "Wnt4", "hh", "ptc", "nLaz",
+                        "wun2", "dpr17", "GstE2", "santa-maria", "so"))
+```
+
+## Polar and stalk cell markers
+
+*upd1* marks polar cells, while *cas* and *zfh1* mark stalk cells.
+
+```{r markers-polar-stalk}
+FeaturePlot(combined, c("cas", "upd1", "zfh1"))
+```
+
+# Follicle and polar cell subset
+
+On the UMAP, the follicle cells sit very close to the escort cells but still form
+a separate group, which can be recognized by its two "horns". Clusters 14 and 20
+(at resolution 1.2) cover the follicle cells and polar cells.
+
+```{r follicle-subset}
+follicle_cells <- subset(x = combined, idents = c(14, 20))
+follicle_cells
+
+DimPlot(follicle_cells, reduction = "umap")
+```
+
+## Sub-clustering
+
+The subset is re-clustered at a low resolution, using the neighbour graph from the
+full dataset, to separate the populations within it.
+
+```{r follicle-recluster}
+follicle_cells <- FindClusters(follicle_cells, graph.name = "integrated_snn", resolution = 0.2)
+DimPlot(follicle_cells, reduction = "umap", label = TRUE)
+```
+
+*upd1* (polar cells) and *cas* and *zfh1* (stalk cells) are used to select the
+sub-clusters along the trajectory from pre-follicle cells to polar cells for the
+regulatory network analysis. Of the two "horns" in the subset, the one expressing
+*upd1* contains the polar cells and the one expressing *zfh1* contains the stalk cells.
+
+```{r follicle-markers}
+FeaturePlot(follicle_cells, c("cas", "upd1", "zfh1"))
+```
+
+## Final selection
+
+Sub-clusters 0, 1 and 3 are kept as the pre-follicle, follicle and polar cells.
+
+```{r follicle-final}
+follicle_cells <- subset(x = follicle_cells, idents = c(0, 1, 3))
+follicle_cells
+
+DimPlot(follicle_cells, reduction = "umap")
+
+saveRDS(follicle_cells, "preFC_FC_polC.rds")
+```
+
+# Session info
+
+R and package versions used for this analysis:
+
+```{r session-info}
+sessionInfo()
+```
