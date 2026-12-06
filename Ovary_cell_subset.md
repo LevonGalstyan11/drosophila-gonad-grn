@@ -6,7 +6,7 @@ December 6, 2026
 
 # Overview
 
-This analysis selects follicle cells and polar cells from a single-cell
+This analysis selects germline, escort, follicle and polar cells from a single-cell
 RNA-seq atlas of the adult *Drosophila* ovary, for later gene regulatory
 network analysis. The three samples are filtered for quality, cleared of
 doublets, normalized with SCTransform and integrated. The cells are then
