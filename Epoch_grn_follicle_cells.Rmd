@@ -34,13 +34,17 @@ are identified by fitting a generalized additive model for each gene, and genes
 with constant expression are excluded.
 
 Next, an initial network is inferred with a context likelihood of relatedness
-(CLR)-like approach. The Pearson correlation between each transcription factor
-and each dynamically expressed gene is converted into two z-scores, one relative
-to all correlations of the transcription factor and one relative to all
-correlations of the target gene, and the two are combined into a single score.
-Links with a combined score above 3 are kept. This favours links that stand out
-for both genes rather than reflecting genes that correlate broadly with many
-others.
+(CLR)-like approach. The strength of the Pearson correlation is computed between
+all pairs of dynamically expressed genes, and for each gene, the distribution of
+its correlations with all other genes is used as its background. Each
+transcription factor and target gene correlation is then compared separately
+with the background distribution of the transcription factor and with that of
+the target gene, giving two z-scores, which are combined into a single score. Links whose
+combined score is above 3 are kept. The cutoff applies to the combined value
+rather than to each z-score separately, so a link can pass when one z-score is
+high on its own or when both are moderately high. Judging each correlation
+against the background of the genes involved reduces false links from genes
+that correlate broadly with many others.
 
 These links are then refined by cross-weighting. For each transcription factor
 and target pair, the cross-correlation of their expression is computed across a
@@ -53,7 +57,7 @@ or implausible interactions.
 Pseudotime is then divided into consecutive stages (epochs), and the network is
 split into the links active within and between each epoch. Finally, the
 importance of each transcription factor in each epoch network is ranked using
-PageRank, betweenness and degree.
+PageRank, betweenness and degree
 
 ```{r setup, include=FALSE}
 knitr::opts_chunk$set(
