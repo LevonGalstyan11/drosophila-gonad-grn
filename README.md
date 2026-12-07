@@ -15,7 +15,7 @@ Each analysis is an R Markdown file (.Rmd) with a rendered report (.md) that sho
 ### Data
 Three adult ovary datasets from GEO series GSE136162 (GSM4615209, GSM4615210, GSM4615211), published in:\
 Rust, K., Byrnes, L.E., Yu, K.S. et al. A single-cell atlas and lineage analysis of the adult Drosophila ovary. Nat Commun 11, 5628 (2020). https://doi.org/10.1038/s41467-020-19361-0\
-The raw data and intermediate .rds objects are not included in this repository. To reproduce the analysis, download the processed count matrices from GEO and place each sample in its own folder (sample_1/, sample_2/, sample_3/) containing barcodes.tsv.gz, features.tsv.gz and matrix.mtx.gz.\
+The raw data and intermediate .rds objects are not included in this repository. To reproduce the analysis, download the processed count matrices from GEO and place each sample in its own folder (sample_1/, sample_2/, sample_3/) containing barcodes.tsv.gz, features.tsv.gz and matrix.mtx.gz.
 
 ### Requirements
 R with the following packages:\
