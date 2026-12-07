@@ -1,0 +1,328 @@
+---
+title: "Gene Regulatory Network Analysis of *Drosophila* Germline Cell Differentiation"
+author: "Levon Galstyan"
+date: "December 7, 2026"
+output:
+  github_document: default
+  html_document:
+    number_sections: true
+    code_folding: show
+    df_print: paged
+---
+
+# Overview
+
+This analysis builds dynamic gene regulatory networks (GRNs) along the
+differentiation trajectory of germline cells in the adult *Drosophila* ovary. It
+starts from the germ cell subset saved in the cell selection analysis
+(`ovary_cell_type_selection.md`, saved as `germ_cells.rds`).
+
+The steps are:
+
+1. Build a trajectory with Monocle 3 and order the cells in pseudotime.
+2. Find genes that change dynamically along pseudotime with epoch.
+3. Reconstruct a GRN between transcription factors (TFs) and dynamic genes.
+4. Split the trajectory into epochs and extract the network active in each epoch.
+5. Rank the most influential TFs and plot the networks.
+
+## Method
+
+Gene regulatory network analysis was performed with epoch. First, genes whose
+expression changes significantly along pseudotime (dynamically expressed genes)
+are identified by fitting a generalized additive model for each gene, and genes
+with constant expression are excluded.
+
+Next, an initial network is inferred with a context likelihood of relatedness
+(CLR)-like approach. The strength of the Pearson correlation is computed between
+all pairs of dynamically expressed genes, and for each gene, the distribution of
+its correlations with all other genes is used as its background. Each
+transcription factor and target gene correlation is then compared separately
+with the background distribution of the transcription factor and with that of
+the target gene, giving two z-scores, which are combined into a single score.
+Links whose combined score is above 3 are kept. The cutoff applies to the
+combined value rather than to each z-score separately, so a link can pass when
+one z-score is high on its own or when both are moderately high. Judging each
+correlation against the background of the genes involved reduces false links
+from genes that correlate broadly with many others.
+
+These links are then refined by cross-weighting. For each transcription factor
+and target pair, the cross-correlation of their expression is computed across a
+range of time lags along pseudotime, and the lag with the highest correlation is
+taken as the offset between them. Links whose timing does not fit direct
+regulation, such as a long delay between transcription factor and target
+expression, are down-weighted. This reduces false positives caused by indirect
+or implausible interactions.
+
+Pseudotime is then divided into consecutive stages (epochs), and the network is
+split into the links active within and between each epoch. Finally, the
+importance of each transcription factor in each epoch network is ranked using
+PageRank, betweenness and degree.
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  message = FALSE,
+  warning = FALSE,
+  fig.width = 10,
+  fig.height = 7
+)
+
+knitr::opts_knit$set(root.dir = "/Users/vandorenlab/Desktop/scAtlas_3/")
+```
+
+# Libraries
+
+```{r libraries}
+library(Seurat)
+library(SeuratWrappers)  # as.cell_data_set()
+library(monocle3)        # trajectory and pseudotime
+library(epoch)           # dynamic GRN reconstruction
+library(dplyr)           # left_join()
+library(ggplot2)         # plot themes
+```
+
+# Input files
+
+```{r input-files}
+germ_file    <- "germ_cells.rds"                                     # from the cell selection analysis
+tf_file      <- "~/Downloads/GSE131971/Trasncription_factors.txt"    # list of Drosophila TFs (FlyBase IDs)
+gene_id_file <- "/Users/vandorenlab/biomart_geneid_gene_name.txt"    # FlyBase ID to gene name table
+```
+
+# Load the germ cell subset
+
+```{r load-data}
+germ_cells <- readRDS(germ_file)
+germ_cells
+
+DefaultAssay(germ_cells) <- "SCT"
+DimPlot(germ_cells, label = TRUE)
+```
+
+## Early germ cell markers
+
+These early germ cell markers are used to determine the start (root) of the
+trajectory.
+
+```{r markers-early}
+FeaturePlot(germ_cells, features = c("RpL37b", "CG32814", "bam"))
+```
+
+# Trajectory with Monocle 3
+
+## Convert to a Monocle object
+
+The Seurat object is converted to a Monocle `cell_data_set`. The clusters and
+UMAP from Seurat are carried over, and all cells are put in a single partition
+so that Monocle builds one connected trajectory.
+
+```{r monocle-convert}
+monocle_object <- as.cell_data_set(germ_cells)
+fData(monocle_object)$gene_short <- rownames(fData(monocle_object))
+
+# all cells in one partition
+recreate.partition <- rep(1, length(monocle_object@colData@rownames))
+names(recreate.partition) <- monocle_object@colData@rownames
+recreate.partition <- as.factor(recreate.partition)
+monocle_object@clusters$UMAP$partitions <- recreate.partition
+
+# Seurat clusters
+list_cluster <- germ_cells@active.ident
+monocle_object@clusters$UMAP$clusters <- list_cluster
+
+# Seurat UMAP coordinates
+monocle_object@int_colData@listData$reducedDims$UMAP <- germ_cells@reductions$umap@cell.embeddings
+```
+
+```{r monocle-clusters}
+plot_cells(monocle_object, color_cells_by = "cluster",
+           label_groups_by_cluster = FALSE, group_label_size = 5) +
+  theme(legend.position = "right")
+```
+
+## Learn the trajectory graph
+
+```{r learn-graph}
+set.seed(123)
+monocle_object <- learn_graph(monocle_object, use_partition = FALSE)
+
+plot_cells(monocle_object, color_cells_by = "cluster",
+           label_groups_by_cluster = FALSE,
+           label_branch_points = TRUE, label_roots = FALSE, label_leaves = TRUE,
+           group_label_size = 5)
+```
+
+## Order the cells in pseudotime
+
+The trajectory starts at the earliest germline cells, at the bottom-left end of
+the UMAP, where the early germ cell markers are expressed. The root is set at
+that tip in code rather than by clicking, so the choice is reproducible.
+
+```{r order-cells}
+# tips (ends) of the trajectory
+g      <- principal_graph(monocle_object)[["UMAP"]]
+leaves <- names(which(igraph::degree(g) == 1))
+
+# UMAP position of each tip
+coords <- t(monocle_object@principal_graph_aux[["UMAP"]]$dp_mst)
+coords[leaves, ]
+
+# root = the bottom-left tip (lowest UMAP 1)
+root_node <- leaves[which.min(coords[leaves, 1])]
+root_node
+
+monocle_object <- order_cells(monocle_object, root_pr_nodes = root_node)
+```
+
+```{r pseudotime-plots}
+plot_cells(monocle_object, color_cells_by = "pseudotime",
+           label_roots = TRUE, label_leaves = TRUE, label_branch_points = TRUE) +
+  labs(title = "Germline cell progression across pseudotime")
+```
+
+## Pseudotime table
+
+```{r pseudotime-table}
+monocle_object$monocle3_pseudotime <- pseudotime(monocle_object)
+data.pseudo <- as.data.frame(colData(monocle_object))
+
+head(data.pseudo)
+summary(data.pseudo$monocle3_pseudotime)
+```
+
+# Gene regulatory network with epoch
+
+## Expression data
+
+SCTransform-normalized expression, with cells in the same order as the pseudotime table.
+
+```{r expression}
+sampTab <- data.pseudo
+
+expDat <- GetAssayData(germ_cells, assay = "SCT", layer = "data")
+expDat <- expDat[, rownames(sampTab)]
+
+all(rownames(sampTab) == colnames(expDat))  # cells match
+dim(expDat)
+```
+
+## Transcription factors
+
+The *Drosophila* TF list (FlyBase IDs) is converted to gene names to match the
+expression data.
+
+```{r tfs}
+dmTFs <- read.table(tf_file)
+colnames(dmTFs) <- "flybase_id"
+
+biomart_geneid_gene_name <- read.csv(gene_id_file)
+colnames(biomart_geneid_gene_name) <- c("flybase_id", "gene_name")
+
+dmTFs <- left_join(dmTFs, biomart_geneid_gene_name, by = "flybase_id")
+dmTFs <- dmTFs$gene_name
+dmTFs <- dmTFs[!is.na(dmTFs)]
+
+length(dmTFs)
+```
+
+## Dynamically expressed genes
+
+Genes whose expression changes along pseudotime (p < 0.05).
+
+```{r dyn-genes}
+xdyn <- findDynGenes(expDat = expDat, sampTab = sampTab,
+                     group_column = "ident", pseudotime_column = "monocle3_pseudotime")
+
+pThresh <- 0.05
+dgenes <- names(xdyn$genes)[xdyn$genes < pThresh]
+dgenes <- dgenes[!is.na(dgenes)]
+
+length(dgenes)
+```
+
+## Static GRN reconstruction
+
+```{r grn}
+expDat_mat <- as.matrix(expDat)
+
+grnDF <- reconstructGRN(expDat_mat, dmTFs, dgenes, method = "pearson", zThresh = 3)
+grnDF <- crossweight(grnDF, expDat_mat, xdyn, filter_thresh = 0)
+
+head(grnDF, 10)
+```
+
+## Dynamic network extraction
+
+The trajectory is split into 6 epochs along pseudotime, genes are assigned to
+the epochs where they are active, and the static network is split into the
+links active within and between epochs.
+
+```{r epochs}
+xdyn$genes <- xdyn$genes[!is.na(xdyn$genes)]
+
+xdyn <- define_epochs(xdyn, expDat_mat, method = "pseudotime", num_epochs = 6)
+epoch_assignments <- assign_epochs(expDat_mat, dynRes = xdyn)
+
+dynamic_grn <- epochGRN(grnDF, epoch_assignments)
+names(dynamic_grn)
+```
+
+## Dynamic TFs along pseudotime
+
+Smoothed expression of the dynamically expressed TFs along pseudotime. This also
+helps to check the epoch assignments.
+
+```{r tf-heatmap, fig.height=14}
+ccells <- xdyn$cells
+expSmoothed <- grnKsmooth(expDat, ccells, BW = 0.03)
+
+tfstoplot <- intersect(dgenes, dmTFs)
+dynTFs <- xdyn
+dynTFs$genes <- dynTFs$genes[names(dynTFs$genes) %in% tfstoplot]
+
+hm_dyn(expSmoothed, dynTFs, topX = 100)
+```
+
+# Network analysis
+
+## Influential TFs
+
+TFs are ranked by PageRank, and by betweenness and degree, in each epoch network.
+
+```{r ranking}
+gene_rank <- compute_pagerank(dynamic_grn, weight_column = "weighted_score")
+another_gene_rank <- compute_betweenness_degree(dynamic_grn, weight_column = "weighted_score")
+```
+
+## Interaction types and communities
+
+```{r interactions}
+dynamic_grn <- add_interaction_type(dynamic_grn)
+head(dynamic_grn$epoch2..epoch3)
+
+community_assignments <- find_communities(dynamic_grn)
+head(community_assignments$epoch3..epoch3)
+```
+
+## Network plots per epoch
+
+TF-only networks for each epoch. Nodes are coloured by community and faded by
+betweenness.
+
+```{r network-plots, fig.width=14, fig.height=12}
+set.seed(123)
+plot_dynnet_detail(dynamic_grn, tfs = dmTFs, only_TFs = TRUE, order = c("epoch1..epoch1"), communities = NULL, compute_betweenness = TRUE)
+plot_dynnet_detail(dynamic_grn, tfs = dmTFs, only_TFs = TRUE, order = c("epoch2..epoch2"), communities = NULL, compute_betweenness = TRUE)
+plot_dynnet_detail(dynamic_grn, tfs = dmTFs, only_TFs = TRUE, order = c("epoch3..epoch3"), communities = NULL, compute_betweenness = TRUE)
+plot_dynnet_detail(dynamic_grn, tfs = dmTFs, only_TFs = TRUE, order = c("epoch4..epoch4"), communities = NULL, compute_betweenness = TRUE)
+plot_dynnet_detail(dynamic_grn, tfs = dmTFs, only_TFs = TRUE, order = c("epoch5..epoch5"), communities = NULL, compute_betweenness = TRUE)
+plot_dynnet_detail(dynamic_grn, tfs = dmTFs, only_TFs = TRUE, order = c("epoch6..epoch6"), communities = NULL, compute_betweenness = TRUE)
+```
+
+# Session info
+
+R and package versions used for this analysis:
+
+```{r session-info}
+sessionInfo()
+```
