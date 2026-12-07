@@ -5,7 +5,7 @@ This repository contains a single-cell RNA-seq analysis of the adult Drosophila 
 A GRN links transcription factors to the genes they are predicted to regulate. A dynamic GRN shows how these links change as cells differentiate. Cells are ordered along a developmental trajectory (pseudotime), the trajectory is divided into consecutive stages (epochs), and a separate network is inferred for each stage.
 
 ### Analyses
-Each analysis is an R Markdown file (.Rmd) with a rendered report (.md) that shows the code, output and figures.\
+Each analysis is an R Markdown file (.Rmd) with a rendered report (.md) that shows the code, output and figures.
 
 
 **1. Cell type isolation:** quality control, doublet removal, SCTransform normalization and integration of three samples, followed by clustering and isolation of germline, escort, and follicle cells.\
