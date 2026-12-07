@@ -20,6 +20,35 @@ The steps are:
 4.  Split the trajectory into epochs and extract the network active in
     each epoch.
 5.  Rank the most influential TFs and plot the networks.
+ 
+## Method
+
+Gene regulatory network analysis was performed with epoch. First, genes whose
+expression changes significantly along pseudotime (dynamically expressed genes)
+are identified by fitting a generalized additive model for each gene, and genes
+with constant expression are excluded.
+
+Next, an initial network is inferred with a context likelihood of relatedness
+(CLR)-like approach. The Pearson correlation between each transcription factor
+and each dynamically expressed gene is converted into two z-scores, one relative
+to all correlations of the transcription factor and one relative to all
+correlations of the target gene, and the two are combined into a single score.
+Links with a combined score above 3 are kept. This favours links that stand out
+for both genes rather than reflecting genes that correlate broadly with many
+others.
+
+These links are then refined by cross-weighting. For each transcription factor
+and target pair, the cross-correlation of their expression is computed across a
+range of time lags along pseudotime, and the lag with the highest correlation is
+taken as the offset between them. Links whose timing does not fit direct
+regulation, such as a long delay between transcription factor and target
+expression, are down-weighted. This reduces false positives caused by indirect
+or implausible interactions.
+
+Pseudotime is then divided into consecutive stages (epochs), and the network is
+split into the links active within and between each epoch. Finally, the
+importance of each transcription factor in each epoch network is ranked using
+PageRank, betweenness and degree.
 
 # Libraries
 
